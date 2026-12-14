@@ -1,0 +1,152 @@
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// The check runs before installing dependencies. Compare SemVer identifiers as numbers
+// or ASCII strings, without losing precision or letting build metadata affect precedence.
+function parse(version) {
+  const match = typeof version === 'string' &&
+    /^(\d+)\.(\d+)\.(\d+)(?:-([a-z0-9-]+(?:\.[a-z0-9-]+)*))?(?:\+[a-z0-9-]+(?:\.[a-z0-9-]+)*)?$/i.exec(version);
+  if (!match) throw new Error(`Invalid version "${version}".`);
+  const [, major, minor, patch, pre] = match;
+  const parts = [major, minor, patch, ...(pre?.split('.') ?? [])].map((id) => {
+    if (/^0\d+$/.test(id)) throw new Error(`Invalid version "${version}".`);
+    return /^\d+$/.test(id) ? BigInt(id) : id;
+  });
+  return { major, parts, prerelease: pre !== undefined };
+}
+
+function compare(a, b) {
+  for (let i = 0; i < Math.min(a.parts.length, b.parts.length); i++) {
+    const x = a.parts[i], y = b.parts[i];
+    if (x === y) continue;
+    if (typeof x !== typeof y) return typeof x === 'bigint' ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  // A release follows its prereleases. Otherwise, a longer matching sequence wins.
+  if (a.prerelease !== b.prerelease) return a.prerelease ? -1 : 1;
+  return a.parts.length - b.parts.length;
+}
+
+export function selectTag(version, tags) {
+  if (!tags || typeof tags !== 'object' || Array.isArray(tags)) throw new Error('Invalid npm dist-tags.');
+  const candidate = parse(version);
+  const { major, prerelease } = candidate;
+  const current = new Map();
+  for (const [tag, text] of Object.entries(tags)) {
+    const value = parse(text);
+    const order = compare(candidate, value);
+    if (order === 0) throw new Error(`npm tag ${tag} already names ${text}.`);
+    current.set(tag, { ...value, older: order > 0 });
+  }
+  const latest = current.get('latest');
+  const next = current.get('next');
+
+  // Keep advancing a major already on latest as a prerelease. Never replace a stable
+  // latest with a prerelease, even for the same major.
+  if ((!latest || latest.older) && (!prerelease || (latest?.prerelease && latest.major === major))) {
+    return { distTag: 'latest', prerelease, moveNext: next?.older ?? false };
+  }
+  if (prerelease && (!latest || latest.older) && (!next || next.older)) {
+    return { distTag: 'next', prerelease, moveNext: false };
+  }
+
+  const distTag = `${prerelease ? 'next' : 'latest'}-${major}`;
+  const previous = current.get(distTag);
+  if (previous && !previous.older) {
+    throw new Error(`Refusing to move ${distTag} backwards from ${tags[distTag]} to ${version}.`);
+  }
+  return { distTag, prerelease, moveNext: false };
+}
+
+function releaseNotes(version, changelog) {
+  // GitHub shows every newline in a release body as a line break, so rejoin wrapped lines.
+  const startsBlock = /^\s*([-*+] |\d+[.)] |#|>|\||```|~~~)/;
+  const standsAlone = /^\s*(#|\||```|~~~)/;
+  const lines = [];
+  let title, fence;
+  for (const line of changelog.replaceAll('\r\n', '\n').split('\n')) {
+    // A heading in a Markdown example is part of the example, even before the first release.
+    if (fence) {
+      if (title !== undefined) lines.push(line);
+      const closing = line.trim();
+      if (closing.startsWith(fence) && /^(`+|~+)$/.test(closing)) fence = undefined;
+      continue;
+    }
+    // A list item can start with a fence. Backtick info strings cannot contain backticks.
+    const opening = /^\s*(?:(?:[-*+]|\d+[.)])\s+)?(`{3,}|~{3,})(.*)$/.exec(line);
+    if (opening && (opening[1][0] === '~' || !opening[2].includes('`'))) {
+      fence = opening[1];
+    } else if (line.startsWith('## ')) {
+      if (title !== undefined) break;
+      title = line.slice(3).trim();
+      continue;
+    }
+    if (title === undefined) continue;
+    const previous = lines.at(-1);
+    if (line.trim() && previous?.trim() && !startsBlock.test(line) && !standsAlone.test(previous)) {
+      lines[lines.length - 1] = `${previous.trimEnd()} ${line.trim()}`;
+    } else {
+      lines.push(line);
+    }
+  }
+
+  if (title === undefined) throw new Error('CHANGELOG.md has no "## <version>" section.');
+  const prefix = `${version} — `;
+  if (!title.startsWith(prefix) || !/^\d{4}-\d{2}-\d{2}$/.test(title.slice(prefix.length))) {
+    throw new Error(`The newest CHANGELOG heading is "## ${title}", and it must be "## ${version} — YYYY-MM-DD".`);
+  }
+  const notes = lines.join('\n').trim();
+  if (!notes) throw new Error(`The CHANGELOG section "## ${title}" is empty.`);
+  return notes;
+}
+
+const tagsUrl = (name) => `https://registry.npmjs.org/-/package/${name.replace('/', '%2f')}/dist-tags`;
+
+async function readTags(name, fetchImpl) {
+  try {
+    const response = await fetchImpl(tagsUrl(name), { cache: 'no-store', signal: AbortSignal.timeout(15_000) });
+    // npm stage requires an existing package. A failed lookup cannot tell us which tags are safe to move.
+    if (response.status !== 200) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } catch (error) {
+    throw new Error(`Could not read the npm registry tags for ${name} (${error.cause?.code ?? error.message}).`);
+  }
+}
+
+export async function prepareRelease(env, fetchImpl) {
+  const read = (file) => readFileSync(join(env.GITHUB_WORKSPACE, file), 'utf8');
+  const { name, version } = JSON.parse(read('package.json'));
+  if (env.GITHUB_REF_NAME !== `v${version}`) {
+    throw new Error(`The tag ${env.GITHUB_REF_NAME} does not match the version in package.json (${version}).`);
+  }
+  const notes = releaseNotes(version, read('CHANGELOG.md'));
+  const tags = await readTags(name, fetchImpl);
+  const { distTag, prerelease, moveNext } = selectTag(version, tags);
+  const npmVersion = version.split('+')[0]; // npm strips build metadata when staging.
+  // npm fixes the tag at staging time. Check the policy again at approval, especially
+  // if another approval has put a stable version on latest in the meantime.
+  let condition = `\`${distTag}\` is missing or names an older version`;
+  if (distTag === 'latest' && prerelease) {
+    condition = `\`latest\` still names an older prerelease of major ${version.split('.')[0]}`;
+  } else if (distTag === 'next') {
+    condition = 'neither `next` nor `latest` names this version or a newer one';
+  }
+  const summary = [
+    '### npm tags',
+    `When this ran, \`latest\` named ${tags.latest ?? 'nothing'} and \`next\` named ${tags.next ?? 'nothing'}. Stage ${npmVersion} under \`${distTag}\`.`,
+    'One maintainer at a time should handle approvals for this package, oldest version first. Finish each approval and all tag updates before starting the next.',
+    'Read the public tags before approval and after each change. Stop if the lookup fails or a previous change is missing.',
+    `\`curl -q -fsS --max-time 15 -H 'Cache-Control: no-cache' '${tagsUrl(name)}'\``,
+    `Only approve if ${condition}. Otherwise reject and re-stage. After rejection, save any edits to the obsolete GitHub draft, discard that draft, keep the Git tag and rerun the build and its dependent jobs to choose the new npm tag.`,
+  ];
+  if (distTag === 'latest' && (moveNext || !tags.next)) {
+    const advance = moveNext ? `run \`npm dist-tag add ${name}@${npmVersion} next\`` : `advance \`next\` to ${npmVersion} too`;
+    summary.push(`After approval, check the tags again. Only if \`latest\` names ${npmVersion} and \`next\` exists and names an older version, ${advance}.`);
+  }
+
+  const dir = join(env.RUNNER_TEMP, 'release');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'notes.md'), `${notes}\n`);
+  appendFileSync(env.GITHUB_STEP_SUMMARY, `${summary.join('\n\n')}\n\n`);
+  appendFileSync(env.GITHUB_OUTPUT, `dist-tag=${distTag}\nprerelease=${prerelease}\n`);
+}

@@ -1,0 +1,10 @@
+name: Prepare npm release
+description: Validate the version tag and changelog, write the GitHub release notes and choose an npm dist-tag.
+outputs:
+  dist-tag:
+    description: npm dist-tag for the staged version
+  prerelease:
+    description: Whether the GitHub release is a prerelease
+runs:
+  using: node24
+  main: index.mjs

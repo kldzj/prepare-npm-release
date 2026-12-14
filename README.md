@@ -1,0 +1,71 @@
+# Prepare an npm release
+
+A GitHub Action for the release workflows in `@kldzj` libraries. It checks a
+version tag against the package and changelog, writes the GitHub release
+notes and chooses the npm dist-tag for staging. The caller builds and stages
+the package. A maintainer approves it on npm.
+
+## Usage
+
+Run the action in a read-only build job on a `v*` tag, after checking out
+the package and before installing its dependencies. Replace `<commit>` with
+the full SHA of a reviewed commit in this repository.
+
+```yaml
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kldzj/prepare-npm-release@<commit>
+        id: release
+      - name: Read the release notes
+        run: cat "$RUNNER_TEMP/release/notes.md"
+```
+
+The action runs on Node.js 24 and has no inputs or package dependencies.
+It reads two files at the root of the checkout.
+
+- `package.json` must name an existing package on the public npm registry.
+  Its version must match the Git tag after the leading `v`.
+- `CHANGELOG.md` must start its release entries with a dated heading such as
+  `## 2.0.0-rc.1 — 2026-12-14` and a nonempty body. Finish the
+  `## Unreleased` section before tagging.
+
+The action writes the newest section to `$RUNNER_TEMP/release/notes.md`.
+It sets `steps.release.outputs.dist-tag` for `npm stage publish --tag` and
+`steps.release.outputs.prerelease` to `true` or `false` for the GitHub draft.
+
+## Which tag moves?
+
+- A newer stable version goes to `latest`.
+- A prerelease advances `latest` only if that tag already names an older
+  prerelease of the same major. Otherwise it goes to `next` if it is newer
+  than both `latest` and `next`.
+- Older releases use `latest-<major>` or `next-<major>`. The action fails
+  if that would roll the numbered tag back, if a tag already names the
+  version, or if it cannot read the registry tags.
+
+npm fixes the dist-tag when the package is staged. Follow the build summary
+before approving. Handle one approval at a time for each package, oldest
+first, and recheck the public tags before approval and after each change.
+If the chosen tag is stale, reject the stage and prepare it again. The
+summary also tells you when to advance an existing `next` after approval.
+
+## Tests
+
+Run `node --test` on Node.js 24. The tests use temporary checkouts and a
+simulated registry. They run offline.
+
+## License
+
+[MIT](LICENSE)
