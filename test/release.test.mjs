@@ -9,7 +9,9 @@ import { prepareRelease, selectTag } from '../release.mjs';
 // [version, tags before staging, tag to move, suggest advancing next after approval]
 for (const [version, tags, distTag, moveNext = false] of [
   ['1.0.0', {}, 'latest'],
-  ['1.0.0-rc.1', {}, 'next'],
+  ['1.0.0-rc.1', {}, 'latest'],
+  ['1.0.0-rc.0', { latest: '0.0.0-stage' }, 'latest'],
+  ['1.0.0', { latest: '0.0.0-stage' }, 'latest'],
   ['1.0.0-rc.9', { latest: '1.0.0-rc.10', next: '1.0.0-rc.10' }, 'next-1'],
   ['1.0.0-rc.9', { latest: '1.0.0-rc.10' }, 'next-1'],
   ['1.0.0-rc.10', { latest: '1.0.0-rc.9', next: '1.0.0-rc.9' }, 'latest', true],
@@ -45,6 +47,8 @@ test('never roll back a numbered tag or republish a tagged version', () => {
   assert.throws(() => selectTag('1.2.0', { latest: '2.0.0', 'latest-1': '1.2.0' }), /latest-1/);
   assert.throws(() => selectTag('1.0.0-rc.10', { 'next-1': '1.0.0-rc.10' }), /next-1/);
   assert.throws(() => selectTag('1.0.0', { legacy: '1.0.0' }), /legacy/);
+  assert.throws(() => selectTag('0.0.0-stage+build.2', { latest: '0.0.0-stage' }), /placeholder/);
+  assert.throws(() => selectTag('0.0.0-stage', {}), /placeholder/);
 });
 
 test('reject invalid versions and malformed tag responses', () => {
@@ -96,7 +100,7 @@ test('headings inside fenced examples do not start or end the newest release', a
   ];
   writeFileSync(changelog, ['# Changelog', '```md', '## Sample release', '```', heading, ...body,
     '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
-  await prepareRelease(env, async () => Response.json({}));
+  await prepareRelease(env, async () => Response.json({ latest: '1.0.0-rc.9' }));
   assert.equal(readFileSync(notes, 'utf8'), [...body.slice(0, -2), 'Keep this migration note.', ''].join('\n'));
 });
 
@@ -105,7 +109,7 @@ test('fences indented inside a list preserve the code and stop before the prior 
     const { env, changelog, heading, notes } = fixture(t);
     const body = ['- Usage', '', start, '    open();', '    close();', '    ```', '', '- Next change.', '```inline code```'];
     writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
-    await prepareRelease(env, async () => Response.json({}));
+    await prepareRelease(env, async () => Response.json({ latest: '1.0.0-rc.9' }));
     assert.equal(readFileSync(notes, 'utf8'), body.join('\n') + '\n');
   }
 });
@@ -118,7 +122,7 @@ test('wrapped lines that start with a number or a hash stay in their paragraph; 
     '### Heading', 'Text',
   ];
   writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
-  await prepareRelease(env, async () => Response.json({}));
+  await prepareRelease(env, async () => Response.json({ latest: '1.0.0-rc.9' }));
   assert.equal(readFileSync(notes, 'utf8'), [
     '- Released in 2026. Next.', '- Fixed in #12 and #13.', '', '#12 is fixed.', '',
     'Steps:', '1. One', '   - sub', '2. Two wraps', '3. Three', '', 'After the list 4. still prose.',
@@ -136,7 +140,7 @@ test('every item of a nested, renumbered or restarted list keeps its own line', 
     '2026. A list that starts', '2027. at 2026', '### Heading', '5. Five', '6. Six',
   ];
   writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
-  await prepareRelease(env, async () => Response.json({}));
+  await prepareRelease(env, async () => Response.json({ latest: '1.0.0-rc.9' }));
   assert.equal(readFileSync(notes, 'utf8'), [
     ...body.slice(0, 2), '   2. sub b wraps', ...body.slice(4), '',
   ].join('\n'));
@@ -150,7 +154,7 @@ test('after a quote or a thematic break any marker starts a list, and an empty o
     '***', '2. Two', '', '- - -', '  2. Two', '', '- a', '-', '- b',
   ];
   writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
-  await prepareRelease(env, async () => Response.json({}));
+  await prepareRelease(env, async () => Response.json({ latest: '1.0.0-rc.9' }));
   assert.equal(readFileSync(notes, 'utf8'), ['Para + more', '', 'Para 1. more', '', ...body.slice(8), ''].join('\n'));
 });
 
@@ -217,12 +221,121 @@ test('check the Git tag and newest changelog section before contacting npm', asy
 
 test('fail closed when npm cannot report the current tags', async (t) => {
   const { env } = fixture(t);
-  for (const status of [401, 404, 500]) {
-    await assert.rejects(prepareRelease(env, async () => new Response(null, { status })), new RegExp(String(status)));
+  // The package document decides whether a package exists. Only its 404 means a new package.
+  for (const [tagStatus, packageStatus] of [[401, 200], [404, 200], [500, 200], [500, 404], [401, 401], [404, 503]]) {
+    const registry = async (url) => new Response(null, { status: url.includes('/-/package/') ? tagStatus : packageStatus });
+    const shown = tagStatus === 500 ? `HTTP 500\\)` : `HTTP ${tagStatus}, then HTTP ${packageStatus} for the package`;
+    await assert.rejects(prepareRelease(env, registry), new RegExp(shown));
   }
   await assert.rejects(prepareRelease(env, async () => new Response('oops')), /registry/);
+  for (const body of [null, [], 'oops']) {
+    await assert.rejects(prepareRelease(env, async () => Response.json(body)), /tags/);
+  }
   await assert.rejects(prepareRelease(env, async () => { throw new Error('offline'); }), /offline/);
+  const offline = async (url) => {
+    if (url.includes('/-/package/')) return new Response(null, { status: 401 });
+    throw new Error('offline');
+  };
+  await assert.rejects(prepareRelease(env, offline), /offline/);
   assert.equal(existsSync(env.GITHUB_OUTPUT), false);
+});
+
+test('stage the first version of a new package under latest', async (t) => {
+  // For a scoped name npm answers 401 on the tags and 404 on the package; for an unscoped name, 404 on both.
+  for (const [version, tagStatus] of [['1.0.0-rc.0', 401], ['1.0.0', 404]]) {
+    const { env } = fixture(t, version);
+    const urls = [];
+    await prepareRelease(env, async (url, options) => {
+      urls.push(url);
+      assert.equal(options.cache, 'no-store');
+      return new Response(null, { status: url.includes('/-/package/') ? tagStatus : 404 });
+    });
+    assert.deepEqual(urls, [
+      'https://registry.npmjs.org/-/package/@example%2flib/dist-tags',
+      'https://registry.npmjs.org/@example%2flib',
+    ]);
+    assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), `dist-tag=latest\nprerelease=${version.includes('-')}\n`);
+    const summary = readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+    assert.ok(summary.includes('the public registry showed no package named @example/lib'));
+    assert.ok(summary.includes('`npm view @example/lib@0.0.0-stage versions --json`, run logged in, lists nothing else'));
+    assert.ok(summary.includes(`Stage ${version} under \`latest\``));
+    assert.ok(summary.includes('Only approve if no tag names a version other than npm\'s 0.0.0-stage placeholder'));
+    assert.equal(summary.includes('After approval, check the tags again'), false);
+  }
+});
+
+// A package that npm created for a staged first version: the placeholder is its only version.
+const placeholderOnly = async (url) => url.includes('/-/package/')
+  ? Response.json({ latest: '0.0.0-stage' })
+  : Response.json({ name: '@example/lib', versions: { '0.0.0-stage': {} } });
+
+test('a first prerelease is approved only while no tag names a real version', async (t) => {
+  const { env } = fixture(t, '1.0.0-rc.2');
+  await prepareRelease(env, placeholderOnly);
+  const summary = readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.ok(summary.includes('Only approve if no tag names a version other than npm\'s 0.0.0-stage placeholder'));
+  assert.equal(selectTag('1.0.0-rc.2', { latest: '0.0.0-stage', next: '1.0.0-rc.1' }).distTag, 'next');
+});
+
+test('a rerun after npm created the placeholder still stages under latest', async (t) => {
+  const { env } = fixture(t, '1.0.0-rc.0');
+  await prepareRelease(env, placeholderOnly);
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'dist-tag=latest\nprerelease=true\n');
+  const summary = readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.ok(summary.includes('`latest` named 0.0.0-stage'));
+  assert.ok(summary.includes('Only approve if no tag names a version other than npm\'s 0.0.0-stage placeholder'));
+  assert.equal(summary.includes('After approval, check the tags again'), false);
+});
+
+test('refuse the first-release rule for a package with versions that no tag names', async (t) => {
+  const { env } = fixture(t, '2.0.0-rc.1');
+  for (const [tags, versions] of [[{}, { '1.0.0': {} }], [{ latest: '0.0.0-stage' }, { '0.0.0-stage': {}, '1.0.0': {} }]]) {
+    const registry = async (url, options) => {
+      if (url.includes('/-/package/')) return Response.json(tags);
+      assert.equal(url, 'https://registry.npmjs.org/@example%2flib');
+      assert.equal(options.cache, 'no-store');
+      return Response.json({ name: '@example/lib', versions });
+    };
+    await assert.rejects(prepareRelease(env, registry), /1\.0\.0/);
+  }
+  for (const document of [{}, { versions: [] }, null]) {
+    const registry = async (url) => url.includes('/-/package/') ? Response.json({}) : Response.json(document);
+    await assert.rejects(prepareRelease(env, registry), /versions/);
+  }
+  assert.equal(existsSync(env.GITHUB_OUTPUT), false);
+});
+
+test('reject a package name npm would trim or a shell would read, before contacting npm', async (t) => {
+  for (const name of [' @example/lib', '@example/lib ', '\t@example/lib', '', 7, undefined, '@example/a b',
+    '@example/lib;id', '@example/$(id)', '@example/`id`', "@example/'lib'", '@example/lib/x', '@/lib']) {
+    const { env } = fixture(t);
+    writeFileSync(join(env.GITHUB_WORKSPACE, 'package.json'), JSON.stringify({ name, version: '1.0.0-rc.10' }));
+    await assert.rejects(prepareRelease(env, () => assert.fail('unexpected fetch')), /package name/);
+  }
+});
+
+test('a scoped name may start with an underscore', async (t) => {
+  const { env } = fixture(t);
+  writeFileSync(join(env.GITHUB_WORKSPACE, 'package.json'), JSON.stringify({ name: '@example/_lib', version: '1.0.0-rc.10' }));
+  await prepareRelease(env, async () => Response.json({ latest: '1.0.0-rc.9' }));
+  assert.equal(readFileSync(env.GITHUB_OUTPUT, 'utf8'), 'dist-tag=latest\nprerelease=true\n');
+});
+
+test('approval conditions say the placeholder does not count', async (t) => {
+  const { env } = fixture(t, '0.0.0-rc.2');
+  const tags = { latest: '0.0.0-stage', next: '0.0.0-rc.1' };
+  assert.equal(selectTag('0.0.0-rc.2', tags).distTag, 'next');
+  await prepareRelease(env, async () => Response.json(tags));
+  const summary = readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  assert.ok(summary.includes("names this version or a newer one (npm's 0.0.0-stage placeholder doesn't count)"));
+});
+
+test('a placeholder on next counts as no next when deciding the recheck', async (t) => {
+  const { env } = fixture(t, '1.1.0');
+  const tags = { latest: '1.0.0', next: '0.0.0-stage' };
+  assert.deepEqual(selectTag('1.1.0', tags), { distTag: 'latest', prerelease: false, moveNext: false });
+  await prepareRelease(env, async () => Response.json(tags));
+  assert.ok(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8').includes('After approval, check the tags again'));
 });
 
 function runAction(env) {

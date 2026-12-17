@@ -35,8 +35,8 @@ jobs:
 The action runs on Node.js 24 and has no inputs or package dependencies.
 It reads two files at the root of the checkout.
 
-- `package.json` must name an existing package on the public npm registry.
-  Its version must match the Git tag after the leading `v`.
+- `package.json` names the package on the public npm registry. Its version
+  must match the Git tag after the leading `v`.
 - `CHANGELOG.md` must start its release entries with a heading that names
   the tagged version and its release date, such as
   `## 2.0.0-rc.1 — 2026-12-14`, and a nonempty body. Until the release
@@ -55,19 +55,47 @@ previous stable release.
 
 ## Which tag moves?
 
+- A new package's first version goes to `latest`, even a prerelease, so
+  that a plain install finds it. npm's `0.0.0-stage` placeholder doesn't
+  count as a version, and the action refuses to stage that version. A
+  package counts as new only while npm lists no other version.
 - A newer stable version goes to `latest`.
 - A prerelease advances `latest` only if that tag already names an older
   prerelease of the same major. Otherwise it goes to `next` if it is newer
   than both `latest` and `next`.
 - Older releases use `latest-<major>` or `next-<major>`. The action fails
   if that would roll the numbered tag back, if a tag already names the
-  version, or if it cannot read the registry tags.
+  version, if it cannot read the registry tags, or if the package name
+  uses a character other than letters, digits, `.`, `_`, `~`, `-` and a
+  scope's `@` and `/`.
 
 npm fixes the dist-tag when the package is staged. Follow the build summary
 before approving. Handle one approval at a time for each package, oldest
 first, and recheck the public tags before approval and after each change.
 If the chosen tag is stale, reject the stage and prepare it again. The
 summary also tells you when to advance an existing `next` after approval.
+
+## A new package
+
+Trusted publishing can only be set up for a package that already exists,
+so the first version needs a token to stage. On npmjs.com, create a
+granular access token with **Read and write (stage only)** for the
+package's scope, the shortest expiry that covers the release and no 2FA
+bypass, and pass it to the staging step. A stage-only token can't publish
+directly. Staging creates the package with npm's public `0.0.0-stage`
+placeholder and keeps the real version pending until approval. Before
+approving, run `npm view <package>@0.0.0-stage versions --json` logged
+in. It should list nothing but the placeholder.
+
+After approving, add the trusted publisher and then delete the secret and
+revoke the token:
+
+```sh
+npm trust github <package> --repo <owner>/<repo> --file publish.yml --allow-stage-publish
+```
+
+npm expires a trusted publisher that hasn't published within two days of
+its creation, so add it shortly before the second release, or add it again.
 
 ## Tests
 
