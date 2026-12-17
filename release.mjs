@@ -58,11 +58,23 @@ export function selectTag(version, tags) {
   return { distTag, prerelease, moveNext: false };
 }
 
+function isDate(text) {
+  const time = Date.parse(text);
+  // Date.parse rolls 2026-02-30 over into March.
+  return /^\d{4}-\d{2}-\d{2}$/.test(text) && !Number.isNaN(time) && new Date(time).toISOString().startsWith(text);
+}
+
 function releaseNotes(version, changelog) {
   // GitHub shows every newline in a release body as a line break, so rejoin wrapped lines.
-  const startsBlock = /^\s*([-*+] |\d+[.)] |#|>|\||```|~~~)/;
-  const standsAlone = /^\s*(#|\||```|~~~)/;
+  const startsBlock = /^\s*(#{1,6}(\s|$)|>|\||```|~~~)/;
+  const standsAlone = /^\s*(#{1,6}(\s|$)|\||```|~~~)/;
+  // In CommonMark, a bullet or an item numbered 1 can interrupt a paragraph unless it is empty. Another number does
+  // so only left of the innermost open item's content, so "  2026. Next" under "- Released in" continues the
+  // paragraph. After a quote line or a thematic break, any marker starts a list.
+  const marker = /^(\s*)(?:([-*+])|(\d{1,9})[.)])( +|$)/;
+  const quoteOrBreak = /^\s*(>|([-*_])( *\2){2,} *$)/;
   const lines = [];
+  const open = []; // content columns of the open list items, outermost first
   let title, fence;
   for (const line of changelog.replaceAll('\r\n', '\n').split('\n')) {
     // A heading in a Markdown example is part of the example, even before the first release.
@@ -83,16 +95,24 @@ function releaseNotes(version, changelog) {
     }
     if (title === undefined) continue;
     const previous = lines.at(-1);
-    if (line.trim() && previous?.trim() && !startsBlock.test(line) && !standsAlone.test(previous)) {
+    const item = marker.exec(line);
+    const indent = line.search(/\S/);
+    const listItem = item && (indent < (open.at(-1) ?? 0) || quoteOrBreak.test(previous ?? '') ||
+      ((item[2] || +item[3] === 1) && line.slice(item[0].length).trim() !== ''));
+    if (line.trim() && previous?.trim() && !startsBlock.test(line) && !listItem && !standsAlone.test(previous)) {
       lines[lines.length - 1] = `${previous.trimEnd()} ${line.trim()}`;
     } else {
       lines.push(line);
+      if (!line.trim()) continue;
+      while (open.length && indent < open.at(-1)) open.pop();
+      // A marker that opens a block starts a list item, even "2026. " after a blank line.
+      if (item) open.push(item[0].length);
     }
   }
 
   if (title === undefined) throw new Error('CHANGELOG.md has no "## <version>" section.');
   const prefix = `${version} — `;
-  if (!title.startsWith(prefix) || !/^\d{4}-\d{2}-\d{2}$/.test(title.slice(prefix.length))) {
+  if (!title.startsWith(prefix) || !isDate(title.slice(prefix.length))) {
     throw new Error(`The newest CHANGELOG heading is "## ${title}", and it must be "## ${version} — YYYY-MM-DD".`);
   }
   const notes = lines.join('\n').trim();

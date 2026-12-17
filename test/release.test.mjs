@@ -110,6 +110,50 @@ test('fences indented inside a list preserve the code and stop before the prior 
   }
 });
 
+test('wrapped lines that start with a number or a hash stay in their paragraph; real lists and headings do not', async (t) => {
+  const { env, changelog, heading, notes } = fixture(t);
+  const body = [
+    '- Released in', '  2026. Next.', '- Fixed in', '  #12 and #13.', '', '#12 is', 'fixed.', '',
+    'Steps:', '1. One', '   - sub', '2. Two', '   wraps', '3. Three', '', 'After the list', '4. still prose.',
+    '### Heading', 'Text',
+  ];
+  writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
+  await prepareRelease(env, async () => Response.json({}));
+  assert.equal(readFileSync(notes, 'utf8'), [
+    '- Released in 2026. Next.', '- Fixed in #12 and #13.', '', '#12 is fixed.', '',
+    'Steps:', '1. One', '   - sub', '2. Two wraps', '3. Three', '', 'After the list 4. still prose.',
+    '### Heading', 'Text', '',
+  ].join('\n'));
+});
+
+test('every item of a nested, renumbered or restarted list keeps its own line', async (t) => {
+  const { env, changelog, heading, notes } = fixture(t);
+  const body = [
+    '1. One', '   1. sub a', '   2. sub b', '   wraps', '2. Two', '3. Three', '',
+    '1. One', '3. Three', '4. Four', '',
+    '- bullet', '2. Two', '',
+    '- Released in', '2026. A list after a bullet', '',
+    '2026. A list that starts', '2027. at 2026', '### Heading', '5. Five', '6. Six',
+  ];
+  writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
+  await prepareRelease(env, async () => Response.json({}));
+  assert.equal(readFileSync(notes, 'utf8'), [
+    ...body.slice(0, 2), '   2. sub b wraps', ...body.slice(4), '',
+  ].join('\n'));
+});
+
+test('after a quote or a thematic break any marker starts a list, and an empty one continues a paragraph', async (t) => {
+  const { env, changelog, heading, notes } = fixture(t);
+  const body = [
+    'Para', '+', 'more', '', 'Para', '1. ', 'more', '',
+    '> 1. One', '> 2. Two', '3. Three', '', '> Note', '2. Two', '',
+    '***', '2. Two', '', '- - -', '  2. Two', '', '- a', '-', '- b',
+  ];
+  writeFileSync(changelog, [heading, ...body, '## 1.0.0-rc.9 — 2026-12-13', 'Old.'].join('\n'));
+  await prepareRelease(env, async () => Response.json({}));
+  assert.equal(readFileSync(notes, 'utf8'), ['Para + more', '', 'Para 1. more', '', ...body.slice(8), ''].join('\n'));
+});
+
 test('give working approval instructions without latest and with build metadata', async (t) => {
   const { env } = fixture(t, '1.0.0+build-1');
   await prepareRelease(env, async () => Response.json({ next: '1.0.0-rc.10' }));
@@ -163,7 +207,8 @@ test('check the Git tag and newest changelog section before contacting npm', asy
   const { env, changelog, heading } = fixture(t);
   const unexpected = () => assert.fail('unexpected fetch');
   await assert.rejects(prepareRelease({ ...env, GITHUB_REF_NAME: 'v1.0.0' }, unexpected), /does not match/);
-  for (const text of ['No headings', '## Unreleased\nNew', heading + '\n\n## Older\nOld']) {
+  const misdated = ['2026-13-01', '2026-02-30', '2026-12-1'].map((date) => `## 1.0.0-rc.10 — ${date}\nNew`);
+  for (const text of ['No headings', '## Unreleased\nNew', heading + '\n\n## Older\nOld', ...misdated]) {
     writeFileSync(changelog, text);
     await assert.rejects(prepareRelease(env, unexpected), /CHANGELOG/);
   }

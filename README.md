@@ -37,13 +37,21 @@ It reads two files at the root of the checkout.
 
 - `package.json` must name an existing package on the public npm registry.
   Its version must match the Git tag after the leading `v`.
-- `CHANGELOG.md` must start its release entries with a dated heading such as
-  `## 2.0.0-rc.1 — 2026-12-14` and a nonempty body. Finish the
-  `## Unreleased` section before tagging.
+- `CHANGELOG.md` must start its release entries with a heading that names
+  the tagged version and its release date, such as
+  `## 2.0.0-rc.1 — 2026-12-14`, and a nonempty body. Until the release
+  commit, write the heading without the date (`## 2.0.0-rc.1`).
 
-The action writes the newest section to `$RUNNER_TEMP/release/notes.md`.
-It sets `steps.release.outputs.dist-tag` for `npm stage publish --tag` and
-`steps.release.outputs.prerelease` to `true` or `false` for the GitHub draft.
+The action writes the newest section to `$RUNNER_TEMP/release/notes.md`,
+joining hard-wrapped lines, since GitHub shows each newline in a release
+body as a line break. It sets `steps.release.outputs.dist-tag` for
+`npm stage publish --tag` and `steps.release.outputs.prerelease` to `true`
+or `false` for the GitHub draft.
+
+Each release candidate gets its own section with the changes since the
+previous candidate, so its release notes show what to retest. A stable
+release folds those sections into one that lists everything since the
+previous stable release.
 
 ## Which tag moves?
 
